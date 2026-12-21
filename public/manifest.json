@@ -1,0 +1,17 @@
+{
+  "name": "Kronos IDX — Screener Candlestick & Akumulasi LQ45",
+  "short_name": "Kronos IDX",
+  "description": "Screener pola candlestick, akumulasi/distribusi, dan prediksi 5 hari saham LQ45 BEI berbasis model open-source Kronos.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F8FA",
+  "theme_color": "#111827",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

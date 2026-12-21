@@ -1,0 +1,463 @@
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import { StockChart } from './Chart.jsx';
+
+function fmtRp(n) {
+  if (n == null || Number.isNaN(n)) return '-';
+  return 'Rp' + Math.round(n).toLocaleString('id-ID');
+}
+
+function fmtPct(n) {
+  if (n == null || Number.isNaN(n)) return '-';
+  const sign = n > 0 ? '+' : '';
+  return sign + n.toFixed(2).replace('.', ',') + '%';
+}
+
+function fmtCmf(n) {
+  if (n == null || Number.isNaN(n)) return '-';
+  const sign = n > 0 ? '+' : '';
+  return sign + n.toFixed(2).replace('.', ',');
+}
+
+function fmtDateId(iso) {
+  if (!iso) return '-';
+  const [y, m, d] = iso.split('-');
+  const months = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+  return parseInt(d, 10) + ' ' + months[parseInt(m, 10)] + ' ' + y;
+}
+
+const SIGNAL_FILTERS = [
+  { id: 'all', label: 'Semua' },
+  { id: 'accumulation', label: 'Akumulasi' },
+  { id: 'bullish', label: 'Bullish' },
+  { id: 'bearish', label: 'Bearish' },
+  { id: 'volume_spike', label: 'Volume Spike' }
+];
+
+export function App() {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  const [query, setQuery] = useState('');
+  const [sector, setSector] = useState('ALL');
+  const [sigFilter, setSigFilter] = useState('all');
+  const [sortCol, setSortCol] = useState('score');
+  const [sortDir, setSortDir] = useState('desc');
+  const [selected, setSelected] = useState(null);
+
+  useEffect(() => {
+    fetch('/data/screener.json')
+      .then((r) => {
+        if (!r.ok) throw new Error('Gagal memuat data screener (HTTP ' + r.status + ')');
+        return r.json();
+      })
+      .then((json) => setData(json))
+      .catch((err) => setError(err.message));
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === 'Escape') setSelected(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const sectors = useMemo(() => {
+    if (!data?.stocks) return [];
+    return Array.from(new Set(data.stocks.map((s) => s.sector))).sort();
+  }, [data]);
+
+  const topPicks = useMemo(() => {
+    if (!data?.stocks) return [];
+    return data.stocks.slice(0, 3);
+  }, [data]);
+
+  const filtered = useMemo(() => {
+    if (!data?.stocks) return [];
+    const q = query.trim().toLowerCase();
+    const list = data.stocks.filter((s) => {
+      if (q && !s.ticker.toLowerCase().includes(q) && !s.name.toLowerCase().includes(q)) {
+        return false;
+      }
+      if (sector !== 'ALL' && s.sector !== sector) {
+        return false;
+      }
+      if (sigFilter === 'accumulation') {
+        return s.signalKey === 'acc_bullish' || s.signalKey === 'accumulation';
+      }
+      if (sigFilter === 'bullish') {
+        return s.signalKey === 'acc_bullish' || s.signalKey === 'bullish';
+      }
+      if (sigFilter === 'bearish') {
+        return s.signalKey === 'bearish';
+      }
+      if (sigFilter === 'volume_spike') {
+        return s.volumeSpike;
+      }
+      return true;
+    });
+
+    const getVal = (s) => {
+      switch (sortCol) {
+        case 'ticker': return s.ticker;
+        case 'lastClose': return s.lastClose;
+        case 'ret1dPct': return s.ret1dPct;
+        case 'kronos5d': return s.kronos.expectedReturn5dPct;
+        case 'bullPaths': return s.kronos.bullishPathsPct;
+        case 'cmf20': return s.cmf20;
+        case 'obv': return s.obvSlope10d;
+        case 'relVol': return s.relVol;
+        case 'score':
+        default: return s.score;
+      }
+    };
+
+    return list.slice().sort((a, b) => {
+      const va = getVal(a);
+      const vb = getVal(b);
+      if (typeof va === 'string') {
+        return sortDir === 'asc' ? va.localeCompare(vb) : vb.localeCompare(va);
+      }
+      return sortDir === 'asc' ? va - vb : vb - va;
+    });
+  }, [data, query, sector, sigFilter, sortCol, sortDir]);
+
+  const toggleSort = (col) => {
+    if (sortCol === col) {
+      setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortCol(col);
+      setSortDir(col === 'ticker' ? 'asc' : 'desc');
+    }
+  };
+
+  const sortArrow = (col) => {
+    if (sortCol !== col) return '';
+    return sortDir === 'desc' ? ' ↓' : ' ↑';
+  };
+
+  const resetFilters = () => {
+    setQuery('');
+    setSector('ALL');
+    setSigFilter('all');
+  };
+
+  if (error) {
+    return (
+      <div class="main">
+        <div class="empty-state" style="background:#fff;border:1px solid #e5e7eb;border-radius:8px;margin-top:24px">
+          <p style="font-weight:600;color:#b91c1c">{error}</p>
+          <p>Coba muat ulang halaman beberapa saat lagi.</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!data) {
+    return (
+      <div class="main">
+        <div class="empty-state" style="margin-top:32px">Memuat data screener LQ45...</div>
+      </div>
+    );
+  }
+
+  const sum = data.summary || {};
+
+  return (
+    <>
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="brand">
+            <h1>Kronos IDX</h1>
+            <span class="brand-sub">Screener Candlestick &amp; Akumulasi LQ45</span>
+          </div>
+          <div class="meta-line num">
+            <span>Data: {fmtDateId(data.marketDate)}</span>
+            <span class="meta-dot">·</span>
+            <span>Update: {data.generatedAtWib}</span>
+            <span class="meta-dot">·</span>
+            <span>Kronos-small ({data.sampleCount} jalur)</span>
+          </div>
+        </div>
+      </header>
+
+      <main class="main">
+        {/* Answer-first KPI strip */}
+        <section class="kpi-grid" aria-label="Ringkasan pasar LQ45">
+          <button class="kpi-card" onClick={() => setSigFilter('accumulation')}>
+            <div class="kpi-label">Akumulasi</div>
+            <div class="kpi-val num" style="color:var(--acc)">{sum.accumulationCount ?? 0}</div>
+            <div class="kpi-sub">{sum.accBullishCount ?? 0} Akumulasi + Bullish</div>
+          </button>
+
+          <button class="kpi-card" onClick={() => setSigFilter('bullish')}>
+            <div class="kpi-label">Kronos Bullish</div>
+            <div class="kpi-val num pos">{sum.bullishCount ?? 0}</div>
+            <div class="kpi-sub">dari {sum.succeeded ?? 0} emiten LQ45</div>
+          </button>
+
+          <button class="kpi-card" onClick={() => setSigFilter('bearish')}>
+            <div class="kpi-label">Distribusi / Bearish</div>
+            <div class="kpi-val num neg">{sum.bearishCount ?? 0}</div>
+            <div class="kpi-sub">{sum.neutralCount ?? 0} netral / campuran</div>
+          </button>
+
+          <button
+            class="kpi-card"
+            onClick={() => {
+              const found = data.stocks.find((s) => s.ticker === sum.topKronosPick?.ticker);
+              if (found) setSelected(found);
+            }}
+          >
+            <div class="kpi-label">Tertinggi Kronos 5H</div>
+            <div class="kpi-val num pos">
+              {sum.topKronosPick ? sum.topKronosPick.ticker + ' ' + fmtPct(sum.topKronosPick.expectedReturn5dPct) : '-'}
+            </div>
+            <div class="kpi-sub">Klik buat liat chart &amp; sinyal</div>
+          </button>
+        </section>
+
+        {/* Top 3 Conviction Picks */}
+        <section aria-label="Sinyal terkuat hari ini">
+          <div class="section-head">
+            <h2 class="section-title">Sinyal Terkuat Hari Ini</h2>
+            <span class="section-hint">Klik kartu untuk chart &amp; rentang p10–p90</span>
+          </div>
+          <div class="picks-grid">
+            {topPicks.map((s) => (
+              <button key={s.ticker} class="pick-card" onClick={() => setSelected(s)}>
+                <div class="pick-top">
+                  <span class="pick-ticker">{s.ticker}</span>
+                  <span class={'badge badge-' + s.signalKey}>{s.signal}</span>
+                </div>
+                <div class="pick-name">{s.name} · {s.sector}</div>
+                <div class="pick-metrics num">
+                  <span class="pick-price">{fmtRp(s.lastClose)}</span>
+                  <span class={'pick-k5d ' + (s.kronos.expectedReturn5dPct >= 0 ? 'pos' : 'neg')}>
+                    5H {fmtPct(s.kronos.expectedReturn5dPct)} ({Math.round(s.kronos.bullishPathsPct)}% naik)
+                  </span>
+                </div>
+                <div class="pick-reasons">{s.reasons.join(' · ')}</div>
+              </button>
+            ))}
+          </div>
+        </section>
+
+        {/* Filter & Search Toolbar */}
+        <section aria-label="Daftar screener LQ45">
+          <div class="toolbar">
+            <div class="toolbar-row">
+              <input
+                type="search"
+                class="search-input"
+                placeholder="Cari kode atau nama emiten (mis. BBCA, Astra)..."
+                value={query}
+                onInput={(e) => setQuery(e.currentTarget.value)}
+                aria-label="Cari saham"
+              />
+              <select
+                class="sector-select"
+                value={sector}
+                onChange={(e) => setSector(e.currentTarget.value)}
+                aria-label="Filter sektor"
+              >
+                <option value="ALL">Semua Sektor</option>
+                {sectors.map((sec) => (
+                  <option key={sec} value={sec}>{sec}</option>
+                ))}
+              </select>
+            </div>
+            <div class="filter-tabs" role="tablist" aria-label="Filter sinyal">
+              {SIGNAL_FILTERS.map((f) => (
+                <button
+                  key={f.id}
+                  role="tab"
+                  aria-selected={sigFilter === f.id}
+                  class={'filter-btn' + (sigFilter === f.id ? ' active' : '')}
+                  onClick={() => setSigFilter(f.id)}
+                >
+                  {f.label}
+                  {f.id === 'all' ? ' (' + data.stocks.length + ')' : ''}
+                  {f.id === 'volume_spike' ? ' (' + (sum.volumeSpikeCount ?? 0) + ')' : ''}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Dense Screener Table */}
+          <div class="table-wrap">
+            {filtered.length === 0 ? (
+              <div class="empty-state">
+                <p>
+                  {sigFilter === 'volume_spike'
+                    ? 'Belum ada saham LQ45 dengan volume >= 1,5x rata-rata 20 hari di sesi ini (volume intraday biasanya baru penuh setelah penutupan 16:15 WIB).'
+                    : 'Tidak ada saham yang cocok dengan filter atau pencarian lo.'}
+                </p>
+                <button class="reset-btn" onClick={resetFilters}>Reset filter</button>
+              </div>
+            ) : (
+              <table class="screener">
+                <thead>
+                  <tr>
+                    <th class="left" style="width:24%" onClick={() => toggleSort('ticker')}>Emiten{sortArrow('ticker')}</th>
+                    <th style="width:12%" onClick={() => toggleSort('lastClose')}>Harga{sortArrow('lastClose')}</th>
+                    <th class="col-1d" style="width:9%" onClick={() => toggleSort('ret1dPct')}>1H{sortArrow('ret1dPct')}</th>
+                    <th style="width:13%" onClick={() => toggleSort('kronos5d')}>Kronos 5H{sortArrow('kronos5d')}</th>
+                    <th class="col-paths" style="width:10%" onClick={() => toggleSort('bullPaths')}>Jalur Naik{sortArrow('bullPaths')}</th>
+                    <th class="col-cmf" style="width:9%" onClick={() => toggleSort('cmf20')}>CMF20{sortArrow('cmf20')}</th>
+                    <th class="col-obv" style="width:8%" onClick={() => toggleSort('obv')}>OBV{sortArrow('obv')}</th>
+                    <th class="col-relvol" style="width:8%" onClick={() => toggleSort('relVol')}>Rel Vol{sortArrow('relVol')}</th>
+                    <th style="width:17%" onClick={() => toggleSort('score')}>Sinyal{sortArrow('score')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.map((s) => (
+                    <tr key={s.ticker} onClick={() => setSelected(s)}>
+                      <td class="left">
+                        <div class="cell-ticker">
+                          <span>{s.ticker}</span>
+                          {s.candlePattern && <span class="pattern-tag">{s.candlePattern}</span>}
+                        </div>
+                        <div class="cell-sub">{s.name}</div>
+                      </td>
+                      <td class="num">
+                        <div style="font-weight:600">{fmtRp(s.lastClose)}</div>
+                        <div class="cell-sub">{s.sector}</div>
+                      </td>
+                      <td class={'col-1d num ' + (s.ret1dPct >= 0 ? 'pos' : 'neg')}>
+                        {fmtPct(s.ret1dPct)}
+                      </td>
+                      <td class={'num ' + (s.kronos.expectedReturn5dPct >= 0 ? 'pos' : 'neg')} style="font-weight:700">
+                        {fmtPct(s.kronos.expectedReturn5dPct)}
+                      </td>
+                      <td class="col-paths num">
+                        {Math.round(s.kronos.bullishPathsPct)}%
+                      </td>
+                      <td class={'col-cmf num ' + (s.cmf20 > 0.04 ? 'pos' : s.cmf20 < -0.04 ? 'neg' : 'muted')}>
+                        {fmtCmf(s.cmf20)}
+                      </td>
+                      <td class={'col-obv ' + (s.obvTrend === 'Naik' ? 'pos' : s.obvTrend === 'Turun' ? 'neg' : 'muted')}>
+                        {s.obvDivergence || s.obvTrend}
+                      </td>
+                      <td class="col-relvol num">
+                        {s.relVol.toFixed(2).replace('.', ',')}x
+                      </td>
+                      <td>
+                        <span class={'badge badge-' + s.signalKey}>{s.signal}</span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </section>
+
+        <footer class="footer">
+          <div>
+            <strong>Disclaimer:</strong> Bukan ajakan beli atau jual (DYOR). Prediksi berasal dari model open-source Kronos (<code>{data.model}</code>) dan data harga harian Yahoo Finance.
+          </div>
+          <div>
+            Konstituen: {data.universe} · Dihitung pada {data.generatedAtWib} ({data.runtimeSeconds} detik di CPU).
+          </div>
+        </footer>
+      </main>
+
+      {/* Detail Drawer */}
+      {selected && (
+        <div
+          class="drawer-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSelected(null);
+          }}
+        >
+          <aside class="drawer" role="dialog" aria-modal="true" aria-label={'Detail ' + selected.ticker}>
+            <div class="drawer-header">
+              <div>
+                <div class="drawer-title-row">
+                  <h2 class="drawer-ticker">{selected.ticker}</h2>
+                  <span class={'badge badge-' + selected.signalKey}>{selected.signal}</span>
+                  {selected.candlePattern && <span class="pattern-tag">{selected.candlePattern}</span>}
+                </div>
+                <div class="muted" style="font-size:12.5px;margin-top:2px">
+                  {selected.name} · {selected.sector}
+                </div>
+              </div>
+              <button class="drawer-close" onClick={() => setSelected(null)} aria-label="Tutup detail">×</button>
+            </div>
+
+            <div class="drawer-price-bar num">
+              <span class="drawer-price">{fmtRp(selected.lastClose)}</span>
+              <span class={selected.ret1dPct >= 0 ? 'pos' : 'neg'} style="font-weight:600">
+                1H {fmtPct(selected.ret1dPct)}
+              </span>
+              <span class="muted">5H {fmtPct(selected.ret5dPct)}</span>
+              <span class="muted">20H {fmtPct(selected.ret20dPct)}</span>
+            </div>
+
+            <StockChart stock={selected} />
+
+            <div class="detail-grid">
+              <div class="detail-card">
+                <h3>Prediksi Kronos (5 Hari Bursa)</h3>
+                <div class="kv-row">
+                  <span class="muted">Target Median (p50)</span>
+                  <strong class={'num ' + (selected.kronos.expectedReturn5dPct >= 0 ? 'pos' : 'neg')}>
+                    {fmtRp(selected.kronos.p50Close5d)} ({fmtPct(selected.kronos.expectedReturn5dPct)})
+                  </strong>
+                </div>
+                <div class="kv-row">
+                  <span class="muted">Rentang p10 – p90</span>
+                  <span class="num">{fmtRp(selected.kronos.p10Close5d)} – {fmtRp(selected.kronos.p90Close5d)}</span>
+                </div>
+                <div class="kv-row">
+                  <span class="muted">Jalur Bullish</span>
+                  <strong class="num">{Math.round(selected.kronos.bullishPathsPct)}% ({Math.round(selected.kronos.bullishPathsPct / 10)}/{data.sampleCount} simulasi)</strong>
+                </div>
+                <div class="kv-row">
+                  <span class="muted">Model</span>
+                  <span style="font-size:11.5px">{data.model}</span>
+                </div>
+              </div>
+
+              <div class="detail-card">
+                <h3>Akumulasi &amp; Candlestick</h3>
+                <div class="kv-row">
+                  <span class="muted">CMF (20 hari)</span>
+                  <strong class={'num ' + (selected.cmf20 > 0.04 ? 'pos' : selected.cmf20 < -0.04 ? 'neg' : '')}>
+                    {fmtCmf(selected.cmf20)}
+                  </strong>
+                </div>
+                <div class="kv-row">
+                  <span class="muted">Tren OBV (10H)</span>
+                  <span class={selected.obvTrend === 'Naik' ? 'pos' : selected.obvTrend === 'Turun' ? 'neg' : ''}>
+                    {selected.obvTrend}{selected.obvDivergence ? ' (' + selected.obvDivergence + ')' : ''}
+                  </span>
+                </div>
+                <div class="kv-row">
+                  <span class="muted">Relative Volume</span>
+                  <span class="num">{selected.relVol.toFixed(2).replace('.', ',')}x rata-rata 20H</span>
+                </div>
+                <div class="kv-row">
+                  <span class="muted">Pola Candlestick</span>
+                  <span>{selected.candlePattern || 'Tidak ada pola klasik'}</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="reasons-box">
+              <h3>Kenapa Sinyal Ini Muncul</h3>
+              <ul class="reasons-list">
+                {selected.reasons.map((r, i) => (
+                  <li key={i}>{r}</li>
+                ))}
+              </ul>
+              <div class="muted" style="font-size:11.5px;margin-top:8px">
+                Tanggal data terakhir: {fmtDateId(selected.lastDate)} · Update screener: {data.generatedAtWib}
+              </div>
+            </div>
+          </aside>
+        </div>
+      )}
+    </>
+  );
+}
