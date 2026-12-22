@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { StockChart } from './Chart.jsx';
+import { GuideModal } from './GuideModal.jsx';
 
 function fmtRp(n) {
   if (n == null || Number.isNaN(n)) return '-';
@@ -42,6 +43,7 @@ export function App() {
   const [sortCol, setSortCol] = useState('score');
   const [sortDir, setSortDir] = useState('desc');
   const [selected, setSelected] = useState(null);
+  const [guideOpen, setGuideOpen] = useState(false);
 
   useEffect(() => {
     fetch('/data/screener.json')
@@ -55,7 +57,7 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Escape') setSelected(null);
+      if (e.key === 'Escape') { setSelected(null); setGuideOpen(false); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -166,9 +168,15 @@ export function App() {
     <>
       <header class="topbar">
         <div class="topbar-inner">
-          <div class="brand">
-            <h1>Kronos IDX</h1>
-            <span class="brand-sub">Screener Candlestick &amp; Akumulasi LQ45</span>
+          <div class="topbar-row-main">
+            <div class="brand">
+              <h1>Kronos IDX</h1>
+              <span class="brand-sub">Screener Candlestick &amp; Akumulasi LQ45</span>
+            </div>
+            <button class="guide-btn" onClick={() => setGuideOpen(true)} aria-label="Buka panduan penggunaan">
+              <span class="guide-btn-icon" aria-hidden="true">?</span>
+              <span>Panduan</span>
+            </button>
           </div>
           <div class="meta-line num">
             <span>Data: {fmtDateId(data.marketDate)}</span>
@@ -458,6 +466,7 @@ export function App() {
           </aside>
         </div>
       )}
+      {guideOpen && <GuideModal onClose={() => setGuideOpen(false)} />}
     </>
   );
 }

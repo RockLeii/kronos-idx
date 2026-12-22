@@ -247,6 +247,9 @@ export function StockChart({ stock }) {
           </text>
         ))}
       </svg>
+      <div class="chart-note">
+        Garis biru = prediksi tengah (<strong>p50</strong>) 5 hari bursa ke depan · Area biru muda = rentang <strong>p10–p90</strong> dari 10 simulasi (makin sempit makin konsisten).
+      </div>
     </div>
   );
 }
