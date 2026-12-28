@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { StockChart } from './Chart.jsx';
 import { GuideModal } from './GuideModal.jsx';
+import { BacktestView } from './BacktestView.jsx';
 
 function fmtRp(n) {
   if (n == null || Number.isNaN(n)) return '-';
@@ -44,6 +45,7 @@ export function App() {
   const [sortDir, setSortDir] = useState('desc');
   const [selected, setSelected] = useState(null);
   const [guideOpen, setGuideOpen] = useState(false);
+  const [view, setView] = useState(() => (window.location.hash === '#backtest' ? 'backtest' : 'screener'));
 
   useEffect(() => {
     fetch('/data/screener.json')
@@ -173,10 +175,30 @@ export function App() {
               <h1>Kronos IDX</h1>
               <span class="brand-sub">Screener Candlestick &amp; Akumulasi LQ45</span>
             </div>
-            <button class="guide-btn" onClick={() => setGuideOpen(true)} aria-label="Buka panduan penggunaan">
-              <span class="guide-btn-icon" aria-hidden="true">?</span>
-              <span>Panduan</span>
-            </button>
+            <div class="topbar-actions">
+              <div class="view-tabs" role="tablist" aria-label="Pilih tampilan">
+                <button
+                  role="tab"
+                  aria-selected={view === 'screener'}
+                  class={'view-tab' + (view === 'screener' ? ' active' : '')}
+                  onClick={() => { setView('screener'); history.replaceState(null, '', '#'); }}
+                >
+                  Screener
+                </button>
+                <button
+                  role="tab"
+                  aria-selected={view === 'backtest'}
+                  class={'view-tab' + (view === 'backtest' ? ' active' : '')}
+                  onClick={() => { setView('backtest'); history.replaceState(null, '', '#backtest'); }}
+                >
+                  Backtest
+                </button>
+              </div>
+              <button class="guide-btn" onClick={() => setGuideOpen(true)} aria-label="Buka panduan penggunaan">
+                <span class="guide-btn-icon" aria-hidden="true">?</span>
+                <span>Panduan</span>
+              </button>
+            </div>
           </div>
           <div class="meta-line num">
             <span>Data: {fmtDateId(data.marketDate)}</span>
@@ -189,6 +211,10 @@ export function App() {
       </header>
 
       <main class="main">
+        {view === 'backtest' ? (
+          <BacktestView />
+        ) : (
+        <>
         {/* Answer-first KPI strip */}
         <section class="kpi-grid" aria-label="Ringkasan pasar LQ45">
           <button class="kpi-card" onClick={() => setSigFilter('accumulation')}>
@@ -359,6 +385,9 @@ export function App() {
             )}
           </div>
         </section>
+
+        </>
+        )}
 
         <footer class="footer">
           <div>
