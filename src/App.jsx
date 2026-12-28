@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { StockChart } from './Chart.jsx';
 import { GuideModal } from './GuideModal.jsx';
 import { BacktestView } from './BacktestView.jsx';
@@ -27,6 +27,8 @@ function fmtDateId(iso) {
   return parseInt(d, 10) + ' ' + months[parseInt(m, 10)] + ' ' + y;
 }
 
+const WORKER_BASE = 'https://kronos-refresh.iota-projects.workers.dev';
+
 const SIGNAL_FILTERS = [
   { id: 'all', label: 'Semua' },
   { id: 'accumulation', label: 'Akumulasi' },
@@ -46,6 +48,83 @@ export function App() {
   const [selected, setSelected] = useState(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [view, setView] = useState(() => (window.location.hash === '#backtest' ? 'backtest' : 'screener'));
+  const [livePrices, setLivePrices] = useState(null);
+  const [liveTimeWib, setLiveTimeWib] = useState(null);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [rescanState, setRescanState] = useState(null); // { tone: 'info'|'ok'|'err', text: string, busy: boolean }
+  const pollTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+    };
+  }, []);
+
+  const handleLivePrices = async () => {
+    if (liveLoading) return;
+    setLiveLoading(true);
+    try {
+      const r = await fetch(WORKER_BASE + '/api/live-prices');
+      const j = await r.json();
+      if (!r.ok || !j.ok) throw new Error(j.error || 'Gagal ambil harga live');
+      setLivePrices(j.prices || {});
+      setLiveTimeWib(j.fetchedTimeWib || j.fetchedAtWib || 'Live');
+    } catch (e) {
+      setRescanState({ tone: 'err', text: 'Harga live gagal dimuat: ' + e.message, busy: false });
+    } finally {
+      setLiveLoading(false);
+    }
+  };
+
+  const handleRescan = async () => {
+    if (rescanState?.busy) return;
+    const prevStamp = data?.generatedAtWib || '';
+    setRescanState({ tone: 'info', text: 'Memicu scan ulang Kronos AI...', busy: true });
+    try {
+      const r = await fetch(WORKER_BASE + '/api/rescan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trigger: 'ui' })
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) {
+        setRescanState({
+          tone: 'err',
+          text: j.message || 'Gagal memicu scan ulang (HTTP ' + r.status + ')',
+          busy: false
+        });
+        return;
+      }
+      setRescanState({ tone: 'info', text: 'Menghitung ulang Kronos AI (~1–2 mnt)...', busy: true });
+      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+      let attempts = 0;
+      pollTimerRef.current = setInterval(async () => {
+        attempts += 1;
+        try {
+          const pr = await fetch('/data/screener.json?t=' + Date.now(), { cache: 'no-store' });
+          if (pr.ok) {
+            const fresh = await pr.json();
+            if (fresh.generatedAtWib && fresh.generatedAtWib !== prevStamp) {
+              clearInterval(pollTimerRef.current);
+              pollTimerRef.current = null;
+              setData(fresh);
+              setLivePrices(null);
+              setLiveTimeWib(null);
+              setRescanState({ tone: 'ok', text: 'Data AI diperbarui (' + fresh.generatedAtWib + ')', busy: false });
+              return;
+            }
+          }
+        } catch {}
+        if (attempts >= 12) {
+          clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
+          setRescanState({ tone: 'info', text: 'Scan masih berjalan di latar. Muat ulang sebentar lagi.', busy: false });
+        }
+      }, 15000);
+    } catch {
+      setRescanState({ tone: 'err', text: 'Koneksi ke server refresh gagal. Coba lagi sebentar.', busy: false });
+    }
+  };
 
   useEffect(() => {
     fetch('/data/screener.json')
@@ -65,20 +144,39 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const sectors = useMemo(() => {
+  const mergedStocks = useMemo(() => {
     if (!data?.stocks) return [];
-    return Array.from(new Set(data.stocks.map((s) => s.sector))).sort();
-  }, [data]);
+    if (!livePrices) return data.stocks;
+    return data.stocks.map((s) => {
+      const lp = livePrices[s.ticker];
+      if (!lp) return s;
+      return {
+        ...s,
+        lastClose: lp.price,
+        ret1dPct: lp.changePct,
+        volume: lp.volume ?? s.volume,
+        lastDate: lp.marketDate || s.lastDate,
+        isLive: true
+      };
+    });
+  }, [data, livePrices]);
+
+  const activeSelected = useMemo(() => {
+    if (!selected) return null;
+    return mergedStocks.find((s) => s.ticker === activeSelected.ticker) || selected;
+  }, [selected, mergedStocks]);
+
+  const sectors = useMemo(() => {
+    return Array.from(new Set(mergedStocks.map((s) => s.sector))).sort();
+  }, [mergedStocks]);
 
   const topPicks = useMemo(() => {
-    if (!data?.stocks) return [];
-    return data.stocks.slice(0, 3);
-  }, [data]);
+    return mergedStocks.slice(0, 3);
+  }, [mergedStocks]);
 
   const filtered = useMemo(() => {
-    if (!data?.stocks) return [];
     const q = query.trim().toLowerCase();
-    const list = data.stocks.filter((s) => {
+    const list = mergedStocks.filter((s) => {
       if (q && !s.ticker.toLowerCase().includes(q) && !s.name.toLowerCase().includes(q)) {
         return false;
       }
@@ -123,7 +221,7 @@ export function App() {
       }
       return sortDir === 'asc' ? va - vb : vb - va;
     });
-  }, [data, query, sector, sigFilter, sortCol, sortDir]);
+  }, [mergedStocks, query, sector, sigFilter, sortCol, sortDir]);
 
   const toggleSort = (col) => {
     if (sortCol === col) {
@@ -200,13 +298,45 @@ export function App() {
               </button>
             </div>
           </div>
-          <div class="meta-line num">
-            <span>Data: {fmtDateId(data.marketDate)}</span>
-            <span class="meta-dot">·</span>
-            <span>Update: {data.generatedAtWib}</span>
-            <span class="meta-dot">·</span>
-            <span>Kronos-small ({data.sampleCount} jalur)</span>
+          <div class="topbar-meta-row">
+            <div class="meta-line num">
+              <span>Data: {fmtDateId(data.marketDate)}</span>
+              <span class="meta-dot">·</span>
+              <span>AI: {data.generatedAtWib}</span>
+              {liveTimeWib && (
+                <span class="live-pill" title="Harga intraday terbaru dari Yahoo Finance">
+                  <span class="live-dot" aria-hidden="true" />
+                  Live {liveTimeWib}
+                </span>
+              )}
+            </div>
+            <div class="refresh-actions">
+              <button
+                class="refresh-btn"
+                onClick={handleLivePrices}
+                disabled={liveLoading}
+                title="Ambil harga & perubahan % terbaru (~1 detik)"
+              >
+                {liveLoading ? 'Memuat...' : '↻ Harga Live'}
+              </button>
+              <button
+                class="refresh-btn refresh-btn-ai"
+                onClick={handleRescan}
+                disabled={!!rescanState?.busy}
+                title="Hitung ulang prediksi Kronos AI & indikator (~1–2 menit)"
+              >
+                {rescanState?.busy ? 'Scanning...' : '↻ Scan AI'}
+              </button>
+            </div>
           </div>
+          {rescanState && (
+            <div class={'rescan-banner rescan-' + rescanState.tone} role="status">
+              <span>{rescanState.text}</span>
+              {!rescanState.busy && (
+                <button class="rescan-dismiss" onClick={() => setRescanState(null)} aria-label="Tutup status">×</button>
+              )}
+            </div>
+          )}
         </div>
       </header>
 
@@ -400,55 +530,55 @@ export function App() {
       </main>
 
       {/* Detail Drawer */}
-      {selected && (
+      {activeSelected && (
         <div
           class="drawer-backdrop"
           onClick={(e) => {
             if (e.target === e.currentTarget) setSelected(null);
           }}
         >
-          <aside class="drawer" role="dialog" aria-modal="true" aria-label={'Detail ' + selected.ticker}>
+          <aside class="drawer" role="dialog" aria-modal="true" aria-label={'Detail ' + activeSelected.ticker}>
             <div class="drawer-header">
               <div>
                 <div class="drawer-title-row">
-                  <h2 class="drawer-ticker">{selected.ticker}</h2>
-                  <span class={'badge badge-' + selected.signalKey}>{selected.signal}</span>
-                  {selected.candlePattern && <span class="pattern-tag">{selected.candlePattern}</span>}
+                  <h2 class="drawer-ticker">{activeSelected.ticker}</h2>
+                  <span class={'badge badge-' + activeSelected.signalKey}>{activeSelected.signal}</span>
+                  {activeSelected.candlePattern && <span class="pattern-tag">{activeSelected.candlePattern}</span>}
                 </div>
                 <div class="muted" style="font-size:12.5px;margin-top:2px">
-                  {selected.name} · {selected.sector}
+                  {activeSelected.name} · {activeSelected.sector}
                 </div>
               </div>
               <button class="drawer-close" onClick={() => setSelected(null)} aria-label="Tutup detail">×</button>
             </div>
 
             <div class="drawer-price-bar num">
-              <span class="drawer-price">{fmtRp(selected.lastClose)}</span>
-              <span class={selected.ret1dPct >= 0 ? 'pos' : 'neg'} style="font-weight:600">
-                1H {fmtPct(selected.ret1dPct)}
+              <span class="drawer-price">{fmtRp(activeSelected.lastClose)}</span>
+              <span class={activeSelected.ret1dPct >= 0 ? 'pos' : 'neg'} style="font-weight:600">
+                1H {fmtPct(activeSelected.ret1dPct)}
               </span>
-              <span class="muted">5H {fmtPct(selected.ret5dPct)}</span>
-              <span class="muted">20H {fmtPct(selected.ret20dPct)}</span>
+              <span class="muted">5H {fmtPct(activeSelected.ret5dPct)}</span>
+              <span class="muted">20H {fmtPct(activeSelected.ret20dPct)}</span>
             </div>
 
-            <StockChart stock={selected} />
+            <StockChart stock={activeSelected} />
 
             <div class="detail-grid">
               <div class="detail-card">
                 <h3>Prediksi Kronos (5 Hari Bursa)</h3>
                 <div class="kv-row">
                   <span class="muted">Target Median (p50)</span>
-                  <strong class={'num ' + (selected.kronos.expectedReturn5dPct >= 0 ? 'pos' : 'neg')}>
-                    {fmtRp(selected.kronos.p50Close5d)} ({fmtPct(selected.kronos.expectedReturn5dPct)})
+                  <strong class={'num ' + (activeSelected.kronos.expectedReturn5dPct >= 0 ? 'pos' : 'neg')}>
+                    {fmtRp(activeSelected.kronos.p50Close5d)} ({fmtPct(activeSelected.kronos.expectedReturn5dPct)})
                   </strong>
                 </div>
                 <div class="kv-row">
                   <span class="muted">Rentang p10 – p90</span>
-                  <span class="num">{fmtRp(selected.kronos.p10Close5d)} – {fmtRp(selected.kronos.p90Close5d)}</span>
+                  <span class="num">{fmtRp(activeSelected.kronos.p10Close5d)} – {fmtRp(activeSelected.kronos.p90Close5d)}</span>
                 </div>
                 <div class="kv-row">
                   <span class="muted">Jalur Bullish</span>
-                  <strong class="num">{Math.round(selected.kronos.bullishPathsPct)}% ({Math.round(selected.kronos.bullishPathsPct / 10)}/{data.sampleCount} simulasi)</strong>
+                  <strong class="num">{Math.round(activeSelected.kronos.bullishPathsPct)}% ({Math.round(activeSelected.kronos.bullishPathsPct / 10)}/{data.sampleCount} simulasi)</strong>
                 </div>
                 <div class="kv-row">
                   <span class="muted">Model</span>
@@ -460,23 +590,23 @@ export function App() {
                 <h3>Akumulasi &amp; Candlestick</h3>
                 <div class="kv-row">
                   <span class="muted">CMF (20 hari)</span>
-                  <strong class={'num ' + (selected.cmf20 > 0.04 ? 'pos' : selected.cmf20 < -0.04 ? 'neg' : '')}>
-                    {fmtCmf(selected.cmf20)}
+                  <strong class={'num ' + (activeSelected.cmf20 > 0.04 ? 'pos' : activeSelected.cmf20 < -0.04 ? 'neg' : '')}>
+                    {fmtCmf(activeSelected.cmf20)}
                   </strong>
                 </div>
                 <div class="kv-row">
                   <span class="muted">Tren OBV (10H)</span>
-                  <span class={selected.obvTrend === 'Naik' ? 'pos' : selected.obvTrend === 'Turun' ? 'neg' : ''}>
-                    {selected.obvTrend}{selected.obvDivergence ? ' (' + selected.obvDivergence + ')' : ''}
+                  <span class={activeSelected.obvTrend === 'Naik' ? 'pos' : activeSelected.obvTrend === 'Turun' ? 'neg' : ''}>
+                    {activeSelected.obvTrend}{activeSelected.obvDivergence ? ' (' + activeSelected.obvDivergence + ')' : ''}
                   </span>
                 </div>
                 <div class="kv-row">
                   <span class="muted">Relative Volume</span>
-                  <span class="num">{selected.relVol.toFixed(2).replace('.', ',')}x rata-rata 20H</span>
+                  <span class="num">{activeSelected.relVol.toFixed(2).replace('.', ',')}x rata-rata 20H</span>
                 </div>
                 <div class="kv-row">
                   <span class="muted">Pola Candlestick</span>
-                  <span>{selected.candlePattern || 'Tidak ada pola klasik'}</span>
+                  <span>{activeSelected.candlePattern || 'Tidak ada pola klasik'}</span>
                 </div>
               </div>
             </div>
@@ -484,12 +614,12 @@ export function App() {
             <div class="reasons-box">
               <h3>Kenapa Sinyal Ini Muncul</h3>
               <ul class="reasons-list">
-                {selected.reasons.map((r, i) => (
+                {activeSelected.reasons.map((r, i) => (
                   <li key={i}>{r}</li>
                 ))}
               </ul>
               <div class="muted" style="font-size:11.5px;margin-top:8px">
-                Tanggal data terakhir: {fmtDateId(selected.lastDate)} · Update screener: {data.generatedAtWib}
+                Tanggal data terakhir: {fmtDateId(activeSelected.lastDate)} · Update screener: {data.generatedAtWib}
               </div>
             </div>
           </aside>
