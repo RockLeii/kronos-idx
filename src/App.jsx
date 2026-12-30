@@ -2,26 +2,28 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { StockChart } from './Chart.jsx';
 import { GuideModal } from './GuideModal.jsx';
 import { BacktestView } from './BacktestView.jsx';
+import { sanitizeScreener, mergeLive, isNum } from './sanitize.js';
+import { ErrorBoundary } from './ErrorBoundary.jsx';
 
 function fmtRp(n) {
-  if (n == null || Number.isNaN(n)) return '-';
+  if (!isNum(n)) return '-';
   return 'Rp' + Math.round(n).toLocaleString('id-ID');
 }
 
 function fmtPct(n) {
-  if (n == null || Number.isNaN(n)) return '-';
+  if (!isNum(n)) return '-';
   const sign = n > 0 ? '+' : '';
   return sign + n.toFixed(2).replace('.', ',') + '%';
 }
 
 function fmtCmf(n) {
-  if (n == null || Number.isNaN(n)) return '-';
+  if (!isNum(n)) return '-';
   const sign = n > 0 ? '+' : '';
   return sign + n.toFixed(2).replace('.', ',');
 }
 
 function fmtDateId(iso) {
-  if (!iso) return '-';
+  if (typeof iso !== 'string' || !iso) return '-';
   const [y, m, d] = iso.split('-');
   const months = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
   return parseInt(d, 10) + ' ' + months[parseInt(m, 10)] + ' ' + y;
@@ -66,9 +68,10 @@ export function App() {
     try {
       const r = await fetch(WORKER_BASE + '/api/live-prices');
       const j = await r.json();
-      if (!r.ok || !j.ok) throw new Error(j.error || 'Gagal ambil harga live');
-      setLivePrices(j.prices || {});
-      setLiveTimeWib(j.fetchedTimeWib || j.fetchedAtWib || 'Live');
+      if (!r.ok || !j?.ok || !j.prices || typeof j.prices !== 'object' || Array.isArray(j.prices)) throw new Error(typeof j?.error === 'string' ? j.error : 'Gagal ambil harga live');
+      setLivePrices(j.prices);
+      const liveTime = j.fetchedTimeWib || j.fetchedAtWib;
+      setLiveTimeWib(typeof liveTime === 'string' ? liveTime : 'Live');
     } catch (e) {
       setRescanState({ tone: 'err', text: 'Harga live gagal dimuat: ' + e.message, busy: false });
     } finally {
@@ -79,6 +82,8 @@ export function App() {
   const handleRescan = async () => {
     if (rescanState?.busy) return;
     const prevStamp = data?.generatedAtWib || '';
+    const prevIso = data?.generatedAtIso || '';
+
     setRescanState({ tone: 'info', text: 'Memicu scan ulang Kronos AI...', busy: true });
     try {
       const r = await fetch(WORKER_BASE + '/api/rescan', {
@@ -90,7 +95,7 @@ export function App() {
       if (!r.ok || !j.ok) {
         setRescanState({
           tone: 'err',
-          text: j.message || 'Gagal memicu scan ulang (HTTP ' + r.status + ')',
+          text: typeof j?.message === 'string' ? j.message : 'Gagal memicu scan ulang (HTTP ' + r.status + ')',
           busy: false
         });
         return;
@@ -98,41 +103,60 @@ export function App() {
       setRescanState({ tone: 'info', text: 'Menghitung ulang Kronos AI (~1–2 mnt)...', busy: true });
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);
       let attempts = 0;
-      pollTimerRef.current = setInterval(async () => {
+      let inFlight = false;
+      const timer = setInterval(async () => {
+        if (pollTimerRef.current !== timer) return;
         attempts += 1;
-        try {
-          const pr = await fetch('/data/screener.json?t=' + Date.now(), { cache: 'no-store' });
-          if (pr.ok) {
-            const fresh = await pr.json();
-            if (fresh.generatedAtWib && fresh.generatedAtWib !== prevStamp) {
-              clearInterval(pollTimerRef.current);
-              pollTimerRef.current = null;
-              setData(fresh);
-              setLivePrices(null);
-              setLiveTimeWib(null);
-              setRescanState({ tone: 'ok', text: 'Data AI diperbarui (' + fresh.generatedAtWib + ')', busy: false });
-              return;
+        if (attempts > 12) {
+          clearInterval(timer);
+          pollTimerRef.current = null;
+          setRescanState({ tone: 'info', text: 'Scan masih berjalan di latar. Muat ulang sebentar lagi.', busy: false });
+          return;
+        }
+        if (!inFlight) {
+          inFlight = true;
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 10000);
+          try {
+            const pr = await fetch('/data/screener.json?t=' + Date.now(), { cache: 'no-store', signal: controller.signal });
+            if (pr.ok) {
+              const fresh = sanitizeScreener(await pr.json());
+              if (pollTimerRef.current !== timer) return;
+              const changed = prevIso ? fresh.generatedAtIso !== prevIso : fresh.generatedAtWib !== prevStamp;
+              if (fresh.generatedAtWib && changed) {
+                clearInterval(timer);
+                pollTimerRef.current = null;
+                setData(fresh);
+                setLivePrices(null);
+                setLiveTimeWib(null);
+                setRescanState({ tone: 'ok', text: 'Data AI diperbarui (' + fresh.generatedAtWib + ')', busy: false });
+                return;
+              }
             }
+          } catch {} finally {
+            clearTimeout(timeout);
+            inFlight = false;
           }
-        } catch {}
-        if (attempts >= 12) {
-          clearInterval(pollTimerRef.current);
+        }
+        if (attempts >= 12 && pollTimerRef.current === timer) {
+          clearInterval(timer);
           pollTimerRef.current = null;
           setRescanState({ tone: 'info', text: 'Scan masih berjalan di latar. Muat ulang sebentar lagi.', busy: false });
         }
       }, 15000);
+      pollTimerRef.current = timer;
     } catch {
       setRescanState({ tone: 'err', text: 'Koneksi ke server refresh gagal. Coba lagi sebentar.', busy: false });
     }
   };
 
   useEffect(() => {
-    fetch('/data/screener.json')
+    fetch('/data/screener.json', { cache: 'no-cache' })
       .then((r) => {
         if (!r.ok) throw new Error('Gagal memuat data screener (HTTP ' + r.status + ')');
         return r.json();
       })
-      .then((json) => setData(json))
+      .then((json) => setData(sanitizeScreener(json)))
       .catch((err) => setError(err.message));
   }, []);
 
@@ -147,23 +171,12 @@ export function App() {
   const mergedStocks = useMemo(() => {
     if (!data?.stocks) return [];
     if (!livePrices) return data.stocks;
-    return data.stocks.map((s) => {
-      const lp = livePrices[s.ticker];
-      if (!lp) return s;
-      return {
-        ...s,
-        lastClose: lp.price,
-        ret1dPct: lp.changePct,
-        volume: lp.volume ?? s.volume,
-        lastDate: lp.marketDate || s.lastDate,
-        isLive: true
-      };
-    });
+    return data.stocks.map((s) => mergeLive(s, livePrices));
   }, [data, livePrices]);
 
   const activeSelected = useMemo(() => {
     if (!selected) return null;
-    return mergedStocks.find((s) => s.ticker === activeSelected.ticker) || selected;
+    return mergedStocks.find((s) => s.ticker === selected.ticker) || selected;
   }, [selected, mergedStocks]);
 
   const sectors = useMemo(() => {
@@ -216,6 +229,9 @@ export function App() {
     return list.slice().sort((a, b) => {
       const va = getVal(a);
       const vb = getVal(b);
+      if (va == null && vb == null) return 0;
+      if (va == null) return 1;
+      if (vb == null) return -1;
       if (typeof va === 'string') {
         return sortDir === 'asc' ? va.localeCompare(vb) : vb.localeCompare(va);
       }
@@ -342,7 +358,7 @@ export function App() {
 
       <main class="main">
         {view === 'backtest' ? (
-          <BacktestView />
+          <ErrorBoundary label="Backtest gagal ditampilkan." resetKey={view}><BacktestView /></ErrorBoundary>
         ) : (
         <>
         {/* Answer-first KPI strip */}
@@ -388,6 +404,7 @@ export function App() {
           </div>
           <div class="picks-grid">
             {topPicks.map((s) => (
+              <ErrorBoundary key={s.ticker} label={s.ticker}>
               <button key={s.ticker} class="pick-card" onClick={() => setSelected(s)}>
                 <div class="pick-top">
                   <span class="pick-ticker">{s.ticker}</span>
@@ -397,11 +414,12 @@ export function App() {
                 <div class="pick-metrics num">
                   <span class="pick-price">{fmtRp(s.lastClose)}</span>
                   <span class={'pick-k5d ' + (s.kronos.expectedReturn5dPct >= 0 ? 'pos' : 'neg')}>
-                    5H {fmtPct(s.kronos.expectedReturn5dPct)} ({Math.round(s.kronos.bullishPathsPct)}% naik)
+                    5H {fmtPct(s.kronos.expectedReturn5dPct)} ({isNum(s.kronos.bullishPathsPct) ? Math.round(s.kronos.bullishPathsPct) + '%' : '-'} naik)
                   </span>
                 </div>
                 <div class="pick-reasons">{s.reasons.join(' · ')}</div>
               </button>
+              </ErrorBoundary>
             ))}
           </div>
         </section>
@@ -475,6 +493,7 @@ export function App() {
                 </thead>
                 <tbody>
                   {filtered.map((s) => (
+                    <ErrorBoundary key={s.ticker} row label={s.ticker}>
                     <tr key={s.ticker} onClick={() => setSelected(s)}>
                       <td class="left">
                         <div class="cell-ticker">
@@ -494,7 +513,7 @@ export function App() {
                         {fmtPct(s.kronos.expectedReturn5dPct)}
                       </td>
                       <td class="col-paths num">
-                        {Math.round(s.kronos.bullishPathsPct)}%
+                        {isNum(s.kronos.bullishPathsPct) ? Math.round(s.kronos.bullishPathsPct) + '%' : '-'}
                       </td>
                       <td class={'col-cmf num ' + (s.cmf20 > 0.04 ? 'pos' : s.cmf20 < -0.04 ? 'neg' : 'muted')}>
                         {fmtCmf(s.cmf20)}
@@ -503,12 +522,13 @@ export function App() {
                         {s.obvDivergence || s.obvTrend}
                       </td>
                       <td class="col-relvol num">
-                        {s.relVol.toFixed(2).replace('.', ',')}x
+                        {isNum(s.relVol) ? s.relVol.toFixed(2).replace('.', ',') + 'x' : '-'}
                       </td>
                       <td>
                         <span class={'badge badge-' + s.signalKey}>{s.signal}</span>
                       </td>
                     </tr>
+                    </ErrorBoundary>
                   ))}
                 </tbody>
               </table>
@@ -561,6 +581,7 @@ export function App() {
               <span class="muted">20H {fmtPct(activeSelected.ret20dPct)}</span>
             </div>
 
+            <ErrorBoundary key={activeSelected.ticker} label="Detail saham ini gagal ditampilkan.">
             <StockChart stock={activeSelected} />
 
             <div class="detail-grid">
@@ -578,7 +599,7 @@ export function App() {
                 </div>
                 <div class="kv-row">
                   <span class="muted">Jalur Bullish</span>
-                  <strong class="num">{Math.round(activeSelected.kronos.bullishPathsPct)}% ({Math.round(activeSelected.kronos.bullishPathsPct / 10)}/{data.sampleCount} simulasi)</strong>
+                  <strong class="num">{isNum(activeSelected.kronos.bullishPathsPct) ? Math.round(activeSelected.kronos.bullishPathsPct) + '%' + (isNum(data.sampleCount) ? ' dari ' + data.sampleCount + ' simulasi' : '') : '-'}</strong>
                 </div>
                 <div class="kv-row">
                   <span class="muted">Model</span>
@@ -602,7 +623,7 @@ export function App() {
                 </div>
                 <div class="kv-row">
                   <span class="muted">Relative Volume</span>
-                  <span class="num">{activeSelected.relVol.toFixed(2).replace('.', ',')}x rata-rata 20H</span>
+                  <span class="num">{isNum(activeSelected.relVol) ? activeSelected.relVol.toFixed(2).replace('.', ',') + 'x rata-rata 20H' : '-'}</span>
                 </div>
                 <div class="kv-row">
                   <span class="muted">Pola Candlestick</span>
@@ -622,10 +643,11 @@ export function App() {
                 Tanggal data terakhir: {fmtDateId(activeSelected.lastDate)} · Update screener: {data.generatedAtWib}
               </div>
             </div>
+            </ErrorBoundary>
           </aside>
         </div>
       )}
-      {guideOpen && <GuideModal onClose={() => setGuideOpen(false)} />}
+      {guideOpen && <ErrorBoundary label="Panduan gagal ditampilkan."><GuideModal onClose={() => setGuideOpen(false)} /></ErrorBoundary>}
     </>
   );
 }

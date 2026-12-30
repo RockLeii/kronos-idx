@@ -1,12 +1,13 @@
 import { useState } from 'preact/hooks';
+import { validHistory, isNum } from './sanitize.js';
 
 function fmtRp(n) {
-  if (n == null || Number.isNaN(n)) return '-';
+  if (!isNum(n)) return '-';
   return 'Rp' + Math.round(n).toLocaleString('id-ID');
 }
 
 function fmtShortDate(iso) {
-  if (!iso) return '';
+  if (typeof iso !== 'string' || !iso) return '';
   const [, m, d] = iso.split('-');
   const months = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
   return parseInt(d, 10) + ' ' + months[parseInt(m, 10)];
@@ -22,11 +23,12 @@ function fmtVol(v) {
 export function StockChart({ stock }) {
   const [hoverIdx, setHoverIdx] = useState(null);
 
-  const hist = (stock.history || []).slice(-45);
-  const fc = stock.kronos?.forecast || [];
+  const hist = (Array.isArray(stock?.history) ? stock.history : []).slice(-45).filter(validHistory);
+  const fc = (Array.isArray(stock?.kronos?.forecast) ? stock.kronos.forecast : []).slice(0, 10)
+    .filter((f) => f && isNum(f.p10) && isNum(f.p50) && isNum(f.p90) && f.p10 > 0 && f.p10 <= f.p50 && f.p50 <= f.p90);
   const totalBars = hist.length + fc.length;
 
-  if (totalBars === 0) {
+  if (hist.length === 0) {
     return <div class="empty-state">Data chart tidak tersedia.</div>;
   }
 

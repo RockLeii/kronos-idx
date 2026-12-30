@@ -78,9 +78,9 @@ def fetch_yahoo_ohlcv(ticker: str, retries: int = 3) -> pd.DataFrame | None:
                     continue
                 if c <= 0 or o <= 0 or h <= 0 or l <= 0:
                     continue
-                if any(math.isnan(x) for x in (o, h, l, c)):
+                if any(not math.isfinite(x) for x in (o, h, l, c)) or h < l:
                     continue
-                v_clean = float(v) if (v is not None and not math.isnan(v) and v >= 0) else 0.0
+                v_clean = float(v) if (v is not None and math.isfinite(v) and v >= 0) else 0.0
                 dt_wib = datetime.datetime.fromtimestamp(ts, tz=WIB)
                 date_str = dt_wib.strftime("%Y-%m-%d")
                 rows.append({
@@ -420,6 +420,31 @@ def classify_signal(ind: dict, kronos_summary: dict) -> tuple[str, str, float, l
     return signal, key, round(float(score), 2), reasons
 
 
+def validate_stock(stock: dict) -> None:
+    """Reject non-finite or incomplete values before publishing a stock."""
+    def check(value, path="stock"):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                check(child, f"{path}.{key}")
+        elif isinstance(value, (list, tuple)):
+            for i, child in enumerate(value):
+                check(child, f"{path}[{i}]")
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"Non-finite number at {path}")
+        elif isinstance(value, np.generic):
+            raise ValueError(f"Non-native numeric value at {path}")
+
+    check(stock)
+    if not stock.get("history") or len(stock["kronos"].get("forecast", [])) != PRED_LEN:
+        raise ValueError("Missing history or forecast bars")
+    for bar in stock["history"]:
+        if any(bar[k] <= 0 for k in ("open", "high", "low", "close")) or bar["high"] < bar["low"] or bar["volume"] < 0:
+            raise ValueError("Invalid historical candle")
+    for bar in stock["kronos"]["forecast"]:
+        if not (0 < bar["p10"] <= bar["p50"] <= bar["p90"]):
+            raise ValueError("Invalid forecast band")
+
+
 def main() -> None:
     t0 = time.time()
     torch.set_num_threads(min(8, os.cpu_count() or 4))
@@ -446,88 +471,96 @@ def main() -> None:
             time.sleep(0.35)
             continue
 
-        last_date = str(df.iloc[-1]["date"])
-        if last_date > latest_market_date:
-            latest_market_date = last_date
+        try:
+            last_date = str(df.iloc[-1]["date"])
 
-        future_dates = next_trading_dates(last_date, PRED_LEN)
+            future_dates = next_trading_dates(last_date, PRED_LEN)
 
-        # Deterministic per-ticker seed for reproducible Monte Carlo paths
-        seed = 20261221 + idx * 131
-        torch.manual_seed(seed)
-        np.random.seed(seed)
+            # Deterministic per-ticker seed for reproducible Monte Carlo paths
+            seed = 20261221 + idx * 131
+            torch.manual_seed(seed)
+            np.random.seed(seed)
 
-        mc_paths = predict_kronos_mc(model, tokenizer, df, future_dates, PRED_LEN, SAMPLE_COUNT, TEMPERATURE, TOP_P, device)
-        # mc_paths shape: (SAMPLE_COUNT, PRED_LEN, 6)
-        last_close = float(df.iloc[-1]["close"])
+            mc_paths = predict_kronos_mc(model, tokenizer, df, future_dates, PRED_LEN, SAMPLE_COUNT, TEMPERATURE, TOP_P, device)
+            # mc_paths shape: (SAMPLE_COUNT, PRED_LEN, 6)
+            last_close = float(df.iloc[-1]["close"])
 
-        forecast_bars = []
-        for d_idx, fdate in enumerate(future_dates):
-            closes_d = mc_paths[:, d_idx, 3]
-            opens_d = mc_paths[:, d_idx, 0]
-            highs_d = mc_paths[:, d_idx, 1]
-            lows_d = mc_paths[:, d_idx, 2]
-            vols_d = mc_paths[:, d_idx, 4]
-            forecast_bars.append({
-                "date": fdate,
-                "p10": round(float(np.percentile(closes_d, 10)), 2),
-                "p50": round(float(np.percentile(closes_d, 50)), 2),
-                "p90": round(float(np.percentile(closes_d, 90)), 2),
-                "open": round(float(np.median(opens_d)), 2),
-                "high": round(float(np.median(highs_d)), 2),
-                "low": round(float(np.median(lows_d)), 2),
-                "volume": int(round(float(np.median(vols_d)))),
-            })
+            forecast_bars = []
+            for d_idx, fdate in enumerate(future_dates):
+                closes_d = mc_paths[:, d_idx, 3]
+                opens_d = mc_paths[:, d_idx, 0]
+                highs_d = mc_paths[:, d_idx, 1]
+                lows_d = mc_paths[:, d_idx, 2]
+                vols_d = mc_paths[:, d_idx, 4]
+                forecast_bars.append({
+                    "date": fdate,
+                    "p10": round(float(np.percentile(closes_d, 10)), 2),
+                    "p50": round(float(np.percentile(closes_d, 50)), 2),
+                    "p90": round(float(np.percentile(closes_d, 90)), 2),
+                    "open": round(float(np.median(opens_d)), 2),
+                    "high": round(float(np.median(highs_d)), 2),
+                    "low": round(float(np.median(lows_d)), 2),
+                    "volume": int(round(float(np.median(vols_d)))),
+                })
 
-        day5_closes = mc_paths[:, -1, 3]
-        p10_5d = float(np.percentile(day5_closes, 10))
-        p50_5d = float(np.percentile(day5_closes, 50))
-        p90_5d = float(np.percentile(day5_closes, 90))
-        exp_ret_5d = (p50_5d / last_close - 1.0) * 100.0
-        p10_ret_5d = (p10_5d / last_close - 1.0) * 100.0
-        p90_ret_5d = (p90_5d / last_close - 1.0) * 100.0
-        bullish_paths_pct = float(np.mean(day5_closes > last_close) * 100.0)
+            day5_closes = mc_paths[:, -1, 3]
+            p10_5d = float(np.percentile(day5_closes, 10))
+            p50_5d = float(np.percentile(day5_closes, 50))
+            p90_5d = float(np.percentile(day5_closes, 90))
+            exp_ret_5d = (p50_5d / last_close - 1.0) * 100.0
+            p10_ret_5d = (p10_5d / last_close - 1.0) * 100.0
+            p90_ret_5d = (p90_5d / last_close - 1.0) * 100.0
+            bullish_paths_pct = float(np.mean(day5_closes > last_close) * 100.0)
 
-        kronos_summary = {
-            "expectedReturn5dPct": round(exp_ret_5d, 2),
-            "p10Return5dPct": round(p10_ret_5d, 2),
-            "p90Return5dPct": round(p90_ret_5d, 2),
-            "p10Close5d": round(p10_5d, 2),
-            "p50Close5d": round(p50_5d, 2),
-            "p90Close5d": round(p90_5d, 2),
-            "bullishPathsPct": round(bullish_paths_pct, 1),
-            "forecast": forecast_bars,
-        }
-
-        ind = compute_indicators(df)
-        signal, signal_key, score, reasons = classify_signal(ind, kronos_summary)
-
-        hist_df = df.tail(HISTORY_OUT_BARS)
-        history = [
-            {
-                "date": str(row["date"]),
-                "open": round(float(row["open"]), 2),
-                "high": round(float(row["high"]), 2),
-                "low": round(float(row["low"]), 2),
-                "close": round(float(row["close"]), 2),
-                "volume": int(round(float(row["volume"]))),
+            kronos_summary = {
+                "expectedReturn5dPct": round(exp_ret_5d, 2),
+                "p10Return5dPct": round(p10_ret_5d, 2),
+                "p90Return5dPct": round(p90_ret_5d, 2),
+                "p10Close5d": round(p10_5d, 2),
+                "p50Close5d": round(p50_5d, 2),
+                "p90Close5d": round(p90_5d, 2),
+                "bullishPathsPct": round(bullish_paths_pct, 1),
+                "forecast": forecast_bars,
             }
-            for _, row in hist_df.iterrows()
-        ]
 
-        stocks_out.append({
-            "ticker": ticker,
-            "name": name,
-            "sector": sector,
-            "lastDate": last_date,
-            **ind,
-            "kronos": kronos_summary,
-            "signal": signal,
-            "signalKey": signal_key,
-            "score": score,
-            "reasons": reasons,
-            "history": history,
-        })
+            ind = compute_indicators(df)
+            signal, signal_key, score, reasons = classify_signal(ind, kronos_summary)
+
+            hist_df = df.tail(HISTORY_OUT_BARS)
+            history = [
+                {
+                    "date": str(row["date"]),
+                    "open": round(float(row["open"]), 2),
+                    "high": round(float(row["high"]), 2),
+                    "low": round(float(row["low"]), 2),
+                    "close": round(float(row["close"]), 2),
+                    "volume": int(round(float(row["volume"]))),
+                }
+                for _, row in hist_df.iterrows()
+            ]
+
+            stocks_candidate = {
+                "ticker": ticker,
+                "name": name,
+                "sector": sector,
+                "lastDate": last_date,
+                **ind,
+                "kronos": kronos_summary,
+                "signal": signal,
+                "signalKey": signal_key,
+                "score": score,
+                "reasons": reasons,
+                "history": history,
+            }
+            validate_stock(stocks_candidate)
+            stocks_out.append(stocks_candidate)
+            if last_date > latest_market_date:
+                latest_market_date = last_date
+        except Exception as e:
+            failed.append(ticker)
+            print(f"[{idx:02d}/{len(LQ45_STOCKS)}] {ticker}: SKIPPED invalid data: {e}", flush=True)
+            time.sleep(0.35)
+            continue
 
         dt_s = time.time() - t_stock
         print(
@@ -576,8 +609,12 @@ def main() -> None:
 
     out_path = PROJECT_ROOT / "public" / "data" / "screener.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+    if not stocks_out:
+        raise RuntimeError("No valid stocks; keeping the previous screener.json")
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    tmp_path = out_path.with_suffix(".json.tmp")
+    tmp_path.write_text(serialized, encoding="utf-8")
+    os.replace(tmp_path, out_path)
 
     print(
         f"\n[Kronos IDX] DONE in {total_runtime}s! Succeeded: {len(stocks_out)}/{len(LQ45_STOCKS)} "
